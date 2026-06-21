@@ -241,7 +241,11 @@ pub fn parse_vrm0_blend_shapes(extensions: &serde_json::Value) -> Option<Express
             .get("presetName")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-        let preset = ExpressionPreset::from_any(preset_name);
+        // presetName が "unknown"（presetを設定し忘れた配布VRMが多い: 例 Hayase Yuuka は
+        // Joy/Angry/Sorrow/Fun/Blink を名前だけで定義）なら、グループ名で解決を試みる。
+        // from_any は "joy"/"sorrow"/"fun"/"blink" 等の名称揺れも吸収するので名前一致で拾える。
+        let preset = ExpressionPreset::from_any(preset_name)
+            .or_else(|| ExpressionPreset::from_any(name));
 
         let binds = group
             .get("binds")
