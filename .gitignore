@@ -1,3 +1,7 @@
 target/
 Cargo.lock
 .DS_Store
+
+# Sinfo (sf) の履歴と作業場所の記録。手元だけに置く
+/.sinfo/
+/.sinfo.bak-*/

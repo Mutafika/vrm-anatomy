@@ -3,6 +3,8 @@
 //! ボーンの長さ・太さ・関節の種類と可動域を定義する。
 //! 座標系: Z-up、単位mm
 
+use crate::bone_alias::{skin_substitute, strip_rig_prefix, synonyms};
+use crate::hierarchy::parents_first;
 use serde::{Deserialize, Serialize};
 
 /// ボーンID
@@ -851,9 +853,12 @@ impl Skeleton {
         // 各ボーンの表示方向を事前計算（子offsetベース、leaf はbone_direction fallback）
         let display_dirs = self.compute_display_directions();
 
-        let mut positions = Vec::with_capacity(self.bones.len());
+        let mut positions = vec![([0.0; 3], [0.0; 3]); self.bones.len()];
+        let parents: Vec<Option<usize>> =
+            self.bones.iter().map(|b| b.parent.map(|p| p.0)).collect();
 
-        for (i, bone) in self.bones.iter().enumerate() {
+        for i in parents_first(&parents) {
+            let bone = &self.bones[i];
             let start = if let Some(parent_id) = bone.parent {
                 let (parent_start, parent_end): ([f32; 3], [f32; 3]) =
                     positions[parent_id.0];
@@ -882,7 +887,7 @@ impl Skeleton {
             };
 
             let end = vec3_add(start, vec3_scale(display_dirs[i], bone.length));
-            positions.push((start, end));
+            positions[i] = (start, end);
         }
 
         positions
@@ -1027,361 +1032,45 @@ impl Skeleton {
         self.bones.len()
     }
 
+    /// ボーンを名前で探す
+    ///
+    /// 完全一致 → `mixamorig:` の有無を無視した一致 → 別の命名体系での同じ部位、の順で解決する。
+    /// 解剖学名・VRM・Mixamo/RPM・Rigify のどの名前でも、どの体系のスケルトンでも引ける。
     pub fn find_bone(&self, name: &str) -> Option<BoneId> {
-        // 1) 完全一致
-        if let Some(pos) = self.bones.iter().position(|b| b.name == name) {
-            return Some(BoneId(pos));
-        }
-        // 1.5a) 入力名からmixamorig:を除去してボーン名と比較
-        if let Some(stripped) = name.strip_prefix("mixamorig:") {
-            if let Some(pos) = self.bones.iter().position(|b| b.name == stripped) {
-                return Some(BoneId(pos));
-            }
-        }
-        // 1.5b) ボーン名からmixamorig:を除去して入力名と比較
-        if let Some(pos) = self.bones.iter().position(|b| {
-            b.name.strip_prefix("mixamorig:").map(|s| s == name).unwrap_or(false)
-        }) {
-            return Some(BoneId(pos));
-        }
-        // 2) エイリアステーブル: anatomical name → Mixamo/RPM/Rigify 等の別名
-        //    双方向解決: 正引き（anatomical name→別名）+ 逆引き（別名→anatomical name）
-        let alternatives: &[&str] = match name {
-            // 体幹
-            "Head" => &["head", "Head", "mixamorig:Head"],
-            "C4" => &["Neck", "neck", "spine.005", "Spine.005", "mixamorig:Neck"],
-            "C2" => &["spine.006", "Spine.006"],
-            "T1" => &["Spine2", "spine.004", "Spine.004", "mixamorig:Spine2"],
-            "T6" => &["Spine1", "spine.003", "Spine.003", "mixamorig:Spine1"],
-            "T10" => &["spine.002", "Spine.002"],
-            "L3" => &["spine.001", "Spine.001"],
-            "L5" => &["Spine", "spine", "mixamorig:Spine"],
-            "Pelvis" => &["Hips", "hips", "mixamorig:Hips"],
-            // 肩
-            "Clavicle_L" => &["LeftShoulder", "shoulder.L", "Shoulder.L", "mixamorig:LeftShoulder"],
-            "Clavicle_R" => &["RightShoulder", "shoulder.R", "Shoulder.R", "mixamorig:RightShoulder"],
-            // 腕
-            "UpperArm_L" => &["LeftArm", "upper_arm.L", "UpperArm.L", "mixamorig:LeftArm"],
-            "UpperArm_R" => &["RightArm", "upper_arm.R", "UpperArm.R", "mixamorig:RightArm"],
-            "Radius_L" => &["LeftForeArm", "forearm.L", "LowerArm.L", "mixamorig:LeftForeArm"],
-            "Radius_R" => &["RightForeArm", "forearm.R", "LowerArm.R", "mixamorig:RightForeArm"],
-            "Hand_L" => &["LeftHand", "hand.L", "Hand.L", "mixamorig:LeftHand"],
-            "Hand_R" => &["RightHand", "hand.R", "Hand.R", "mixamorig:RightHand"],
-            // 脚
-            "Femur_L" => &["LeftUpLeg", "thigh.L", "UpperLeg.L", "mixamorig:LeftUpLeg"],
-            "Femur_R" => &["RightUpLeg", "thigh.R", "UpperLeg.R", "mixamorig:RightUpLeg"],
-            "Tibia_L" => &["LeftLeg", "shin.L", "LowerLeg.L", "mixamorig:LeftLeg"],
-            "Tibia_R" => &["RightLeg", "shin.R", "LowerLeg.R", "mixamorig:RightLeg"],
-            "Foot_L" => &["LeftFoot", "foot.L", "Foot.L", "mixamorig:LeftFoot"],
-            "Foot_R" => &["RightFoot", "foot.R", "Foot.R", "mixamorig:RightFoot"],
-            "MT_Hallux_L" => &["LeftToeBase", "toe.L", "Toes.L", "mixamorig:LeftToeBase"],
-            "MT_Hallux_R" => &["RightToeBase", "toe.R", "Toes.R", "mixamorig:RightToeBase"],
-            // 右手指 (anatomical name → Mixamo/RPM名)
-            "MC_Thumb_R" => &["RightHandThumb1", "thumb.01.R", "mixamorig:RightHandThumb1"],
-            "PP_Thumb_R" => &["RightHandThumb2", "thumb.02.R", "mixamorig:RightHandThumb2"],
-            "DP_Thumb_R" => &["RightHandThumb3", "thumb.03.R", "mixamorig:RightHandThumb3"],
-            "PP_Index_R" => &["RightHandIndex1", "f_index.01.R", "mixamorig:RightHandIndex1"],
-            "MP_Index_R" => &["RightHandIndex2", "f_index.02.R", "mixamorig:RightHandIndex2"],
-            "DP_Index_R" => &["RightHandIndex3", "f_index.03.R", "mixamorig:RightHandIndex3"],
-            "PP_Middle_R" => &["RightHandMiddle1", "f_middle.01.R", "mixamorig:RightHandMiddle1"],
-            "MP_Middle_R" => &["RightHandMiddle2", "f_middle.02.R", "mixamorig:RightHandMiddle2"],
-            "DP_Middle_R" => &["RightHandMiddle3", "f_middle.03.R", "mixamorig:RightHandMiddle3"],
-            "PP_Ring_R" => &["RightHandRing1", "f_ring.01.R", "mixamorig:RightHandRing1"],
-            "MP_Ring_R" => &["RightHandRing2", "f_ring.02.R", "mixamorig:RightHandRing2"],
-            "DP_Ring_R" => &["RightHandRing3", "f_ring.03.R", "mixamorig:RightHandRing3"],
-            "PP_Pinky_R" => &["RightHandPinky1", "f_pinky.01.R", "mixamorig:RightHandPinky1"],
-            "MP_Pinky_R" => &["RightHandPinky2", "f_pinky.02.R", "mixamorig:RightHandPinky2"],
-            "DP_Pinky_R" => &["RightHandPinky3", "f_pinky.03.R", "mixamorig:RightHandPinky3"],
-            // 左手指
-            "MC_Thumb_L" => &["LeftHandThumb1", "thumb.01.L", "mixamorig:LeftHandThumb1"],
-            "PP_Thumb_L" => &["LeftHandThumb2", "thumb.02.L", "mixamorig:LeftHandThumb2"],
-            "DP_Thumb_L" => &["LeftHandThumb3", "thumb.03.L", "mixamorig:LeftHandThumb3"],
-            "PP_Index_L" => &["LeftHandIndex1", "f_index.01.L", "mixamorig:LeftHandIndex1"],
-            "MP_Index_L" => &["LeftHandIndex2", "f_index.02.L", "mixamorig:LeftHandIndex2"],
-            "DP_Index_L" => &["LeftHandIndex3", "f_index.03.L", "mixamorig:LeftHandIndex3"],
-            "PP_Middle_L" => &["LeftHandMiddle1", "f_middle.01.L", "mixamorig:LeftHandMiddle1"],
-            "MP_Middle_L" => &["LeftHandMiddle2", "f_middle.02.L", "mixamorig:LeftHandMiddle2"],
-            "DP_Middle_L" => &["LeftHandMiddle3", "f_middle.03.L", "mixamorig:LeftHandMiddle3"],
-            "PP_Ring_L" => &["LeftHandRing1", "f_ring.01.L", "mixamorig:LeftHandRing1"],
-            "MP_Ring_L" => &["LeftHandRing2", "f_ring.02.L", "mixamorig:LeftHandRing2"],
-            "DP_Ring_L" => &["LeftHandRing3", "f_ring.03.L", "mixamorig:LeftHandRing3"],
-            "PP_Pinky_L" => &["LeftHandPinky1", "f_pinky.01.L", "mixamorig:LeftHandPinky1"],
-            "MP_Pinky_L" => &["LeftHandPinky2", "f_pinky.02.L", "mixamorig:LeftHandPinky2"],
-            "DP_Pinky_L" => &["LeftHandPinky3", "f_pinky.03.L", "mixamorig:LeftHandPinky3"],
-            // Mixamo名 → VRM名（逆引き: プリセットがMixamo名を使う場合にVRM名ボーンを解決）
-            // 右手指
-            "RightHandThumb1" => &["rightThumbMetacarpal", "MC_Thumb_R"],
-            "RightHandThumb2" => &["rightThumbProximal", "PP_Thumb_R"],
-            "RightHandThumb3" => &["rightThumbDistal", "DP_Thumb_R"],
-            "RightHandIndex1" => &["rightIndexProximal", "PP_Index_R"],
-            "RightHandIndex2" => &["rightIndexIntermediate", "MP_Index_R"],
-            "RightHandIndex3" => &["rightIndexDistal", "DP_Index_R"],
-            "RightHandMiddle1" => &["rightMiddleProximal", "PP_Middle_R"],
-            "RightHandMiddle2" => &["rightMiddleIntermediate", "MP_Middle_R"],
-            "RightHandMiddle3" => &["rightMiddleDistal", "DP_Middle_R"],
-            "RightHandRing1" => &["rightRingProximal", "PP_Ring_R"],
-            "RightHandRing2" => &["rightRingIntermediate", "MP_Ring_R"],
-            "RightHandRing3" => &["rightRingDistal", "DP_Ring_R"],
-            "RightHandPinky1" => &["rightLittleProximal", "PP_Pinky_R"],
-            "RightHandPinky2" => &["rightLittleIntermediate", "MP_Pinky_R"],
-            "RightHandPinky3" => &["rightLittleDistal", "DP_Pinky_R"],
-            // 左手指
-            "LeftHandThumb1" => &["leftThumbMetacarpal", "MC_Thumb_L"],
-            "LeftHandThumb2" => &["leftThumbProximal", "PP_Thumb_L"],
-            "LeftHandThumb3" => &["leftThumbDistal", "DP_Thumb_L"],
-            "LeftHandIndex1" => &["leftIndexProximal", "PP_Index_L"],
-            "LeftHandIndex2" => &["leftIndexIntermediate", "MP_Index_L"],
-            "LeftHandIndex3" => &["leftIndexDistal", "DP_Index_L"],
-            "LeftHandMiddle1" => &["leftMiddleProximal", "PP_Middle_L"],
-            "LeftHandMiddle2" => &["leftMiddleIntermediate", "MP_Middle_L"],
-            "LeftHandMiddle3" => &["leftMiddleDistal", "DP_Middle_L"],
-            "LeftHandRing1" => &["leftRingProximal", "PP_Ring_L"],
-            "LeftHandRing2" => &["leftRingIntermediate", "MP_Ring_L"],
-            "LeftHandRing3" => &["leftRingDistal", "DP_Ring_L"],
-            "LeftHandPinky1" => &["leftLittleProximal", "PP_Pinky_L"],
-            "LeftHandPinky2" => &["leftLittleIntermediate", "MP_Pinky_L"],
-            "LeftHandPinky3" => &["leftLittleDistal", "DP_Pinky_L"],
-            _ => &[],
+        let position = |wanted: &str| {
+            self.bones.iter().position(|b| strip_rig_prefix(&b.name) == wanted)
         };
-        for alt in alternatives {
-            if let Some(pos) = self.bones.iter().position(|b| b.name == *alt) {
-                return Some(BoneId(pos));
-            }
-        }
-        // 3) 逆引き: 入力名がエイリアス値に含まれていればそのanatomical nameで検索
-        //    例: "Hips" → Pelvis, "LeftArm" → UpperArm_L, "RightForeArm" → Radius_R
-        let reverse_map: &[(&str, &[&str])] = &[
-            ("Pelvis", &["Hips", "hips", "mixamorig:Hips"]),
-            ("L5", &["Spine", "spine", "mixamorig:Spine"]),
-            ("L3", &["spine.001", "Spine.001"]),
-            ("T10", &["spine.002", "Spine.002"]),
-            ("T6", &["Spine1", "spine.003", "Spine.003", "mixamorig:Spine1"]),
-            ("T1", &["Spine2", "spine.004", "Spine.004", "mixamorig:Spine2"]),
-            ("C4", &["Neck", "neck", "spine.005", "Spine.005", "mixamorig:Neck"]),
-            ("C2", &["spine.006", "Spine.006"]),
-            ("Head", &["head", "mixamorig:Head"]),
-            ("Jaw", &["jaw"]),
-            ("Clavicle_L", &["LeftShoulder", "shoulder.L", "Shoulder.L", "mixamorig:LeftShoulder"]),
-            ("Clavicle_R", &["RightShoulder", "shoulder.R", "Shoulder.R", "mixamorig:RightShoulder"]),
-            ("UpperArm_L", &["LeftArm", "upper_arm.L", "UpperArm.L", "mixamorig:LeftArm"]),
-            ("UpperArm_R", &["RightArm", "upper_arm.R", "UpperArm.R", "mixamorig:RightArm"]),
-            ("Radius_L", &["LeftForeArm", "forearm.L", "LowerArm.L", "mixamorig:LeftForeArm"]),
-            ("Radius_R", &["RightForeArm", "forearm.R", "LowerArm.R", "mixamorig:RightForeArm"]),
-            ("Hand_L", &["LeftHand", "hand.L", "Hand.L", "mixamorig:LeftHand"]),
-            ("Hand_R", &["RightHand", "hand.R", "Hand.R", "mixamorig:RightHand"]),
-            ("Femur_L", &["LeftUpLeg", "thigh.L", "UpperLeg.L", "mixamorig:LeftUpLeg"]),
-            ("Femur_R", &["RightUpLeg", "thigh.R", "UpperLeg.R", "mixamorig:RightUpLeg"]),
-            ("Tibia_L", &["LeftLeg", "shin.L", "LowerLeg.L", "mixamorig:LeftLeg"]),
-            ("Tibia_R", &["RightLeg", "shin.R", "LowerLeg.R", "mixamorig:RightLeg"]),
-            ("Foot_L", &["LeftFoot", "foot.L", "Foot.L", "mixamorig:LeftFoot"]),
-            ("Foot_R", &["RightFoot", "foot.R", "Foot.R", "mixamorig:RightFoot"]),
-            ("MT_Hallux_L", &["LeftToeBase", "toe.L", "Toes.L", "mixamorig:LeftToeBase"]),
-            ("MT_Hallux_R", &["RightToeBase", "toe.R", "Toes.R", "mixamorig:RightToeBase"]),
-            // 右手指
-            ("MC_Thumb_R", &["RightHandThumb1", "thumb.01.R", "mixamorig:RightHandThumb1"]),
-            ("PP_Thumb_R", &["RightHandThumb2", "thumb.02.R", "mixamorig:RightHandThumb2"]),
-            ("DP_Thumb_R", &["RightHandThumb3", "thumb.03.R", "mixamorig:RightHandThumb3"]),
-            ("PP_Index_R", &["RightHandIndex1", "f_index.01.R", "mixamorig:RightHandIndex1"]),
-            ("MP_Index_R", &["RightHandIndex2", "f_index.02.R", "mixamorig:RightHandIndex2"]),
-            ("DP_Index_R", &["RightHandIndex3", "f_index.03.R", "mixamorig:RightHandIndex3"]),
-            ("PP_Middle_R", &["RightHandMiddle1", "f_middle.01.R", "mixamorig:RightHandMiddle1"]),
-            ("MP_Middle_R", &["RightHandMiddle2", "f_middle.02.R", "mixamorig:RightHandMiddle2"]),
-            ("DP_Middle_R", &["RightHandMiddle3", "f_middle.03.R", "mixamorig:RightHandMiddle3"]),
-            ("PP_Ring_R", &["RightHandRing1", "f_ring.01.R", "mixamorig:RightHandRing1"]),
-            ("MP_Ring_R", &["RightHandRing2", "f_ring.02.R", "mixamorig:RightHandRing2"]),
-            ("DP_Ring_R", &["RightHandRing3", "f_ring.03.R", "mixamorig:RightHandRing3"]),
-            ("PP_Pinky_R", &["RightHandPinky1", "f_pinky.01.R", "mixamorig:RightHandPinky1"]),
-            ("MP_Pinky_R", &["RightHandPinky2", "f_pinky.02.R", "mixamorig:RightHandPinky2"]),
-            ("DP_Pinky_R", &["RightHandPinky3", "f_pinky.03.R", "mixamorig:RightHandPinky3"]),
-            // 左手指
-            ("MC_Thumb_L", &["LeftHandThumb1", "thumb.01.L", "mixamorig:LeftHandThumb1"]),
-            ("PP_Thumb_L", &["LeftHandThumb2", "thumb.02.L", "mixamorig:LeftHandThumb2"]),
-            ("DP_Thumb_L", &["LeftHandThumb3", "thumb.03.L", "mixamorig:LeftHandThumb3"]),
-            ("PP_Index_L", &["LeftHandIndex1", "f_index.01.L", "mixamorig:LeftHandIndex1"]),
-            ("MP_Index_L", &["LeftHandIndex2", "f_index.02.L", "mixamorig:LeftHandIndex2"]),
-            ("DP_Index_L", &["LeftHandIndex3", "f_index.03.L", "mixamorig:LeftHandIndex3"]),
-            ("PP_Middle_L", &["LeftHandMiddle1", "f_middle.01.L", "mixamorig:LeftHandMiddle1"]),
-            ("MP_Middle_L", &["LeftHandMiddle2", "f_middle.02.L", "mixamorig:LeftHandMiddle2"]),
-            ("DP_Middle_L", &["LeftHandMiddle3", "f_middle.03.L", "mixamorig:LeftHandMiddle3"]),
-            ("PP_Ring_L", &["LeftHandRing1", "f_ring.01.L", "mixamorig:LeftHandRing1"]),
-            ("MP_Ring_L", &["LeftHandRing2", "f_ring.02.L", "mixamorig:LeftHandRing2"]),
-            ("DP_Ring_L", &["LeftHandRing3", "f_ring.03.L", "mixamorig:LeftHandRing3"]),
-            ("PP_Pinky_L", &["LeftHandPinky1", "f_pinky.01.L", "mixamorig:LeftHandPinky1"]),
-            ("MP_Pinky_L", &["LeftHandPinky2", "f_pinky.02.L", "mixamorig:LeftHandPinky2"]),
-            ("DP_Pinky_L", &["LeftHandPinky3", "f_pinky.03.L", "mixamorig:LeftHandPinky3"]),
-        ];
-        // mixamorig:プレフィックス除去版も照合
-        let check_name = name.strip_prefix("mixamorig:").unwrap_or(name);
-        for &(anatomical_name, alt_names) in reverse_map {
-            for &alt in alt_names {
-                let alt_check = alt.strip_prefix("mixamorig:").unwrap_or(alt);
-                if check_name == alt || check_name == alt_check {
-                    if let Some(pos) = self.bones.iter().position(|b| b.name == anatomical_name) {
-                        return Some(BoneId(pos));
-                    }
-                }
-            }
-        }
-        None
+        self.bones
+            .iter()
+            .position(|b| b.name == name)
+            .or_else(|| position(strip_rig_prefix(name)))
+            .or_else(|| synonyms(name).iter().copied().find_map(position))
+            .map(BoneId)
     }
 
     /// glTFジョイント名をanatomical bone indexにマッピング
     ///
-    /// 完全一致 → エイリアステーブル → Pelvis(0)フォールバック の優先順で解決。
+    /// find_bone() → ドットをアンダースコアに変換 → 代わりの骨（手 → 橈骨、足 → 脛骨 など）
+    /// → Pelvis(0) の優先順で解決。
     /// 返り値はglTFジョイントインデックス→anatomical bone indexの変換テーブル。
     pub fn map_gltf_joint_names(&self, gltf_names: &[String]) -> Vec<u32> {
-        // Blender標準名 / Rigify名 → anatomical nameのエイリアステーブル
-        // 大文字・小文字両方登録（case-insensitiveルックアップの代わり）
-        let aliases: &[(&str, &str)] = &[
-            // === 体幹（Rigify spine.000〜005 対応）===
-            ("Hips", "Pelvis"),
-            ("hips", "Pelvis"),
-            ("Spine", "L5"),
-            ("spine", "L5"),
-            // Rigify脊椎セグメント（小文字 + 大文字）
-            ("spine.001", "L3"),
-            ("Spine.001", "L3"),
-            ("spine.002", "T10"),
-            ("Spine.002", "T10"),
-            ("spine.003", "T6"),
-            ("Spine.003", "T6"),
-            ("spine.004", "T1"),
-            ("Spine.004", "T1"),
-            ("spine.005", "C4"),
-            ("Spine.005", "C4"),
-            ("spine.006", "C2"),
-            ("Spine.006", "C2"),
-            // 旧形式の脊椎名
-            ("Spine1", "T12"),
-            ("Spine2", "T6"),
-            ("Chest", "T1"),
-            ("chest", "T1"),
-            ("Neck", "C4"),
-            ("neck", "C4"),
-            ("Head", "Head"),
-            ("head", "Head"),
-            // === 肩帯 ===
-            ("Shoulder.L", "Clavicle_L"),
-            ("shoulder.L", "Clavicle_L"),
-            ("Shoulder.R", "Clavicle_R"),
-            ("shoulder.R", "Clavicle_R"),
-            // === 腕 ===
-            ("UpperArm.L", "UpperArm_L"),
-            ("upper_arm.L", "UpperArm_L"),
-            ("UpperArm.R", "UpperArm_R"),
-            ("upper_arm.R", "UpperArm_R"),
-            ("LowerArm.L", "Radius_L"),
-            ("forearm.L", "Radius_L"),
-            ("LowerArm.R", "Radius_R"),
-            ("forearm.R", "Radius_R"),
-            ("Hand.L", "Radius_L"),
-            ("hand.L", "Radius_L"),
-            ("Hand.R", "Radius_R"),
-            ("hand.R", "Radius_R"),
-            // === 脚 ===
-            ("UpperLeg.L", "Femur_L"),
-            ("thigh.L", "Femur_L"),
-            ("UpperLeg.R", "Femur_R"),
-            ("thigh.R", "Femur_R"),
-            ("LowerLeg.L", "Tibia_L"),
-            ("shin.L", "Tibia_L"),
-            ("LowerLeg.R", "Tibia_R"),
-            ("shin.R", "Tibia_R"),
-            ("Foot.L", "Foot_L"),
-            ("foot.L", "Foot_L"),
-            ("LeftFoot", "Foot_L"),
-            ("mixamorig:LeftFoot", "Foot_L"),
-            ("Foot.R", "Foot_R"),
-            ("foot.R", "Foot_R"),
-            ("RightFoot", "Foot_R"),
-            ("mixamorig:RightFoot", "Foot_R"),
-            ("Toes.L", "MT_Hallux_L"),
-            ("toe.L", "MT_Hallux_L"),
-            ("LeftToeBase", "MT_Hallux_L"),
-            ("mixamorig:LeftToeBase", "MT_Hallux_L"),
-            ("Toes.R", "MT_Hallux_R"),
-            ("toe.R", "MT_Hallux_R"),
-            ("RightToeBase", "MT_Hallux_R"),
-            ("mixamorig:RightToeBase", "MT_Hallux_R"),
-            // === Rigify 股関節・踵 ===
-            ("pelvis.L", "Femur_L"),
-            ("pelvis.R", "Femur_R"),
-            ("heel.02.L", "Tibia_L"),
-            ("heel.02.R", "Tibia_R"),
-            // === Rigify 指（左）===
-            ("thumb.01.L", "MC_Thumb_L"),
-            ("thumb.02.L", "PP_Thumb_L"),
-            ("thumb.03.L", "DP_Thumb_L"),
-            ("f_index.01.L", "PP_Index_L"),
-            ("f_index.02.L", "MP_Index_L"),
-            ("f_index.03.L", "DP_Index_L"),
-            ("f_middle.01.L", "PP_Middle_L"),
-            ("f_middle.02.L", "MP_Middle_L"),
-            ("f_middle.03.L", "DP_Middle_L"),
-            ("f_ring.01.L", "PP_Ring_L"),
-            ("f_ring.02.L", "MP_Ring_L"),
-            ("f_ring.03.L", "DP_Ring_L"),
-            ("f_pinky.01.L", "PP_Pinky_L"),
-            ("f_pinky.02.L", "MP_Pinky_L"),
-            ("f_pinky.03.L", "DP_Pinky_L"),
-            // === Rigify 指（右）===
-            ("thumb.01.R", "MC_Thumb_R"),
-            ("thumb.02.R", "PP_Thumb_R"),
-            ("thumb.03.R", "DP_Thumb_R"),
-            ("f_index.01.R", "PP_Index_R"),
-            ("f_index.02.R", "MP_Index_R"),
-            ("f_index.03.R", "DP_Index_R"),
-            ("f_middle.01.R", "PP_Middle_R"),
-            ("f_middle.02.R", "MP_Middle_R"),
-            ("f_middle.03.R", "DP_Middle_R"),
-            ("f_ring.01.R", "PP_Ring_R"),
-            ("f_ring.02.R", "MP_Ring_R"),
-            ("f_ring.03.R", "DP_Ring_R"),
-            ("f_pinky.01.R", "PP_Pinky_R"),
-            ("f_pinky.02.R", "MP_Pinky_R"),
-            ("f_pinky.03.R", "DP_Pinky_R"),
-        ];
-
-        let alias_map: std::collections::HashMap<&str, &str> =
-            aliases.iter().copied().collect();
-
         gltf_names
             .iter()
             .enumerate()
             .map(|(i, gltf_name)| {
-                // 1. find_bone() — 完全一致 + エイリアス(find_bone内) + ドット変換
-                if let Some(bone_id) = self.find_bone(gltf_name) {
-                    return bone_id.0 as u32;
-                }
-
-                // 2. "mixamorig:" プレフィックス除去して再試行
-                if let Some(stripped) = gltf_name.strip_prefix("mixamorig:") {
-                    if let Some(bone_id) = self.find_bone(stripped) {
-                        return bone_id.0 as u32;
-                    }
-                }
-
-                // 3. ドット→アンダースコア変換
-                let underscore_name = gltf_name.replace('.', "_");
-                if &underscore_name != gltf_name {
-                    if let Some(bone_id) = self.find_bone(&underscore_name) {
-                        return bone_id.0 as u32;
-                    }
-                }
-
-                // 4. レガシーエイリアステーブル（古い形式との互換）
-                if let Some(&anatomical_name) = alias_map.get(gltf_name.as_str()) {
-                    if let Some(bone_id) = self.find_bone(anatomical_name) {
-                        return bone_id.0 as u32;
-                    }
-                }
-
-                // 5. フォールバック: Pelvis(0) + 警告
-                tracing::warn!(
-                    "glTFジョイント[{}] '{}' がスケルトンに見つかりません → Pelvis(0)にフォールバック",
-                    i, gltf_name
-                );
-                0
+                self.find_bone(gltf_name)
+                    .or_else(|| self.find_bone(&gltf_name.replace('.', "_")))
+                    .or_else(|| self.find_bone(skin_substitute(gltf_name)?))
+                    .map_or_else(
+                        || {
+                            tracing::warn!(
+                                "glTFジョイント[{}] '{}' がスケルトンに見つかりません → Pelvis(0)にフォールバック",
+                                i, gltf_name
+                            );
+                            0
+                        },
+                        |bone_id| bone_id.0 as u32,
+                    )
             })
             .collect()
     }
@@ -2073,5 +1762,84 @@ mod tests {
             "MC_Middle_L is only {:.0}mm from shoulder (expected >400mm)",
             dist
         );
+    }
+
+    /// 名前だけのスケルトン
+    fn named(names: &[&str]) -> Skeleton {
+        Skeleton {
+            bones: names.iter().map(|name| BoneDef {
+                name: name.to_string(),
+                parent: None,
+                offset: [0.0; 3],
+                length: 1.0,
+                radius: 1.0,
+                mass: 1.0,
+                joint_type: JointType::Fixed,
+                pose_stiffness: 0.0,
+                pose_damping: 0.0,
+                use_direct_offset: true,
+            }).collect(),
+        }
+    }
+
+    const VRM_BODY: &[&str] = &[
+        "hips", "spine", "chest", "upperChest", "neck", "head",
+        "leftShoulder", "leftUpperArm", "leftLowerArm", "leftHand",
+        "rightShoulder", "rightUpperArm", "rightLowerArm", "rightHand",
+        "leftUpperLeg", "leftLowerLeg", "leftFoot", "leftToes",
+        "rightUpperLeg", "rightLowerLeg", "rightFoot", "rightToes",
+    ];
+    const MIXAMO_BODY: &[&str] = &[
+        "Hips", "Spine", "Spine1", "Spine2", "Neck", "Head",
+        "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
+        "RightShoulder", "RightArm", "RightForeArm", "RightHand",
+        "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase",
+        "RightUpLeg", "RightLeg", "RightFoot", "RightToeBase",
+    ];
+
+    #[test]
+    fn test_find_bone_between_vrm_and_mixamo() {
+        let vrm = named(VRM_BODY);
+        let mixamo = named(MIXAMO_BODY);
+        let prefixed: Vec<String> = MIXAMO_BODY.iter().map(|n| format!("mixamorig:{n}")).collect();
+        let prefixed_skeleton = named(&prefixed.iter().map(String::as_str).collect::<Vec<_>>());
+        for (i, (v, m)) in VRM_BODY.iter().zip(MIXAMO_BODY).enumerate() {
+            assert_eq!(vrm.find_bone(m), Some(BoneId(i)), "{m} → {v}");
+            assert_eq!(vrm.find_bone(&prefixed[i]), Some(BoneId(i)), "{} → {v}", prefixed[i]);
+            assert_eq!(mixamo.find_bone(v), Some(BoneId(i)), "{v} → {m}");
+            assert_eq!(prefixed_skeleton.find_bone(v), Some(BoneId(i)), "{v} → {}", prefixed[i]);
+        }
+        assert_eq!(vrm.find_bone("Femur_L"), vrm.find_bone("leftUpperLeg"));
+        assert_eq!(vrm.find_bone("NonExistentBone"), None);
+    }
+
+    #[test]
+    fn test_preset_clips_resolve_on_vrm_skeleton() {
+        use crate::AnimationClip;
+        let vrm = named(VRM_BODY);
+        for clip in [AnimationClip::walk_cycle(), AnimationClip::run_cycle(),
+                     AnimationClip::wave_hello_r(), AnimationClip::nod_yes(), AnimationClip::shake_no()] {
+            for track in &clip.tracks {
+                assert!(vrm.find_bone(&track.bone_name).is_some(), "{}: {}", clip.name, track.bone_name);
+            }
+        }
+    }
+
+    #[cfg(feature = "humanoid")]
+    #[test]
+    fn test_map_gltf_joint_names_hands_and_feet() {
+        // 解剖学モデルには手・足をまとめるボーンが無いので、根元の骨に付ける（骨盤ではなく）
+        let skel = Skeleton::humanoid();
+        for (names, expected) in [
+            (["LeftHand", "mixamorig:LeftHand", "leftHand", "hand.L"], "Radius_L"),
+            (["RightHand", "mixamorig:RightHand", "rightHand", "Hand.R"], "Radius_R"),
+            (["LeftFoot", "mixamorig:LeftFoot", "leftFoot", "foot.L"], "Tibia_L"),
+            (["RightFoot", "mixamorig:RightFoot", "rightFoot", "Foot.R"], "Tibia_R"),
+        ] {
+            let expected = skel.find_bone(expected).unwrap().0 as u32;
+            assert_eq!(skel.map_gltf_joint_names(&names.map(String::from)), [expected; 4], "{names:?}");
+        }
+        // アニメーションの対象としては解決しない（すねを二重に回さないため）
+        assert_eq!(skel.find_bone("LeftFoot"), None);
     }
 }

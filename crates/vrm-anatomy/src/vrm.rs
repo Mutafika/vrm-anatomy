@@ -3,6 +3,7 @@
 //! VRM 1.0 (VRMC_vrm) と VRM 0.x (VRM) のヒューマノイドボーンマッピングを読み取り、
 //! glTFノード階層からSkeletonを自動生成する。
 
+use crate::bone_alias::strip_rig_prefix;
 use crate::gltf_types::GltfNodeInfo;
 use crate::skeleton::{BoneDef, BoneId, JointType, Skeleton};
 use std::collections::HashMap;
@@ -89,8 +90,13 @@ pub fn parse_vrm0(extensions: &serde_json::Value) -> Option<Vrm0Humanoid> {
 
     let mut bones = Vec::new();
     for bone_val in bones_arr {
-        let bone_name = bone_val.get("bone").and_then(|b| b.as_str())?;
-        let node = bone_val.get("node").and_then(|n| n.as_u64())?;
+        // 未割り当て（node: -1 など）のボーンだけ飛ばす
+        let (Some(bone_name), Some(node)) = (
+            bone_val.get("bone").and_then(|b| b.as_str()),
+            bone_val.get("node").and_then(|n| n.as_u64()),
+        ) else {
+            continue;
+        };
         bones.push(Vrm0HumanBone {
             bone: bone_name.to_string(),
             node: node as usize,
@@ -159,6 +165,7 @@ pub fn parse_vrmc_spring_bone(extensions: &serde_json::Value) -> Option<VrmcSpri
 /// キネマティック: 体幹 + 手・足・つま先・Endボーン（位置制御、安定した土台）
 /// ダイナミック: 腕・脚・指のみ（モーター制御、アニメーション対応）
 pub fn is_kinematic_bone(vrm_bone_name: &str) -> bool {
+    let vrm_bone_name = strip_rig_prefix(vrm_bone_name);
     // 体幹: キネマティック（安定した土台、位置制御）
     if matches!(vrm_bone_name,
         // VRM名
@@ -436,13 +443,8 @@ fn compute_node_world_translations(
 
     for (i, node) in nodes.iter().enumerate() {
         if node.parent.is_none() {
-            // ルートノード: 自身のTRS適用
-            let scaled_t = [
-                node.translation[0] * node.scale[0],
-                node.translation[1] * node.scale[1],
-                node.translation[2] * node.scale[2],
-            ];
-            world_translations[i] = scaled_t;
+            // ルートノード: 自身のスケールは子にだけ効き、自身の位置には掛からない（T * R * S）
+            world_translations[i] = node.translation;
             world_rotations[i] = node.rotation;
             world_scales[i] = node.scale;
             processed[i] = true;
@@ -611,7 +613,7 @@ impl Skeleton {
                 joint_type,
                 pose_stiffness,
                 pose_damping,
-                use_direct_offset: false,
+                use_direct_offset: true,
             });
 
             vrm_name_to_bone_idx.insert(vrm_name.to_string(), bone_idx);
@@ -659,38 +661,18 @@ impl Skeleton {
             node_to_vrm.insert(bone.node, name.clone());
         }
 
-        // ノード名→ノードインデックスのマップ
-        let name_to_node: HashMap<&str, usize> = nodes.iter()
-            .map(|n| (n.name.as_str(), n.index))
-            .collect();
-
+        let joint_nodes = resolve_joint_nodes(nodes, skin_joint_names);
+        let node_idx_to_bone_idx = bone_index_by_node(&joint_nodes);
         let mut bones: Vec<BoneDef> = Vec::new();
-        let mut node_idx_to_bone_idx: HashMap<usize, usize> = HashMap::new();
 
         // glTFスキンジョイント順にボーンを作成
-        for (skin_idx, joint_name) in skin_joint_names.iter().enumerate() {
-            let node_idx = name_to_node.get(joint_name.as_str()).copied()
-                .unwrap_or(skin_idx); // フォールバック
-
-            let bone_idx = bones.len();
-
+        for (joint_name, &node_idx) in skin_joint_names.iter().zip(&joint_nodes) {
             // VRMヒューマノイドボーンかどうか
             let vrm_name = node_to_vrm.get(&node_idx).cloned()
                 .unwrap_or_else(|| joint_name.clone());
 
             // 親ボーン: glTFノードの親をたどってスキンジョイントにヒットするまで上る
-            let parent_bone_idx = {
-                let mut current = node_idx;
-                let mut found = None;
-                while let Some(p) = nodes.get(current).and_then(|n| n.parent) {
-                    if let Some(&bidx) = node_idx_to_bone_idx.get(&p) {
-                        found = Some(bidx);
-                        break;
-                    }
-                    current = p;
-                }
-                found
-            };
+            let parent = find_skin_parent(node_idx, nodes, &node_idx_to_bone_idx);
 
             // ボーン長
             let bone_length = if humanoid.human_bones.contains_key(&vrm_name) {
@@ -703,12 +685,7 @@ impl Skeleton {
             };
 
             // オフセット
-            let offset = if let Some(parent_idx) = parent_bone_idx {
-                // 親のノードインデックスを探す
-                let parent_node = nodes.iter()
-                    .find(|n| node_idx_to_bone_idx.get(&n.index) == Some(&parent_idx))
-                    .map(|n| n.index)
-                    .unwrap_or(0);
+            let offset = if let Some((parent_node, _)) = parent {
                 let parent_wt = world_translations[parent_node];
                 let child_wt = world_translations[node_idx];
                 let parent_mm = yup_to_zup_mm(parent_wt);
@@ -733,7 +710,7 @@ impl Skeleton {
 
             bones.push(BoneDef {
                 name: vrm_name,
-                parent: parent_bone_idx.map(BoneId),
+                parent: parent.map(|(_, bone_idx)| BoneId(bone_idx)),
                 offset,
                 length: bone_length.max(1.0),
                 radius,
@@ -741,10 +718,8 @@ impl Skeleton {
                 joint_type,
                 pose_stiffness,
                 pose_damping,
-                use_direct_offset: false,
+                use_direct_offset: true,
             });
-
-            node_idx_to_bone_idx.insert(node_idx, bone_idx);
         }
 
         tracing::info!("VRM Skeleton (skin order): {} bones", bones.len());
@@ -774,41 +749,19 @@ impl Skeleton {
         // gltf_loaderは常にY-up→Z-up変換 (x,-z,y)*1000 を適用するので
         // スケルトンも同じ変換を使う（軸検出は不要、頂点と座標系を一致させる）
 
-        // ノード名→ノードインデックスのマップ
-        let name_to_node: HashMap<&str, usize> = nodes.iter()
-            .map(|n| (n.name.as_str(), n.index))
-            .collect();
-
+        let joint_nodes = resolve_joint_nodes(nodes, skin_joint_names);
+        let node_idx_to_bone_idx = bone_index_by_node(&joint_nodes);
         let mut bones: Vec<BoneDef> = Vec::new();
-        let mut node_idx_to_bone_idx: HashMap<usize, usize> = HashMap::new();
 
-        for (skin_idx, joint_name) in skin_joint_names.iter().enumerate() {
-            let node_idx = name_to_node.get(joint_name.as_str()).copied()
-                .unwrap_or(skin_idx);
-
-            let bone_idx = bones.len();
-
+        for (joint_name, &node_idx) in skin_joint_names.iter().zip(&joint_nodes) {
             // 親ボーン: glTFノードの親をたどってスキンジョイントにヒットするまで上る
-            let parent_bone_idx = {
-                let mut current = node_idx;
-                let mut found = None;
-                while let Some(p) = nodes.get(current).and_then(|n| n.parent) {
-                    if let Some(&bidx) = node_idx_to_bone_idx.get(&p) {
-                        found = Some(bidx);
-                        break;
-                    }
-                    current = p;
-                }
-                found
-            };
+            let parent = find_skin_parent(node_idx, nodes, &node_idx_to_bone_idx);
 
             // ボーン長: 子ジョイントまでの距離 or デフォルト
             let bone_length = {
                 let children_in_skin: Vec<usize> = nodes.get(node_idx)
                     .map(|n| n.children.iter()
-                        .filter(|&&c| node_idx_to_bone_idx.contains_key(&c) || skin_joint_names.iter().any(|s| {
-                            nodes.get(c).map(|cn| cn.name == *s).unwrap_or(false)
-                        }))
+                        .filter(|c| node_idx_to_bone_idx.contains_key(c))
                         .copied()
                         .collect())
                     .unwrap_or_default();
@@ -820,11 +773,7 @@ impl Skeleton {
             };
 
             // オフセット
-            let offset = if let Some(parent_idx) = parent_bone_idx {
-                let parent_node = nodes.iter()
-                    .find(|n| node_idx_to_bone_idx.get(&n.index) == Some(&parent_idx))
-                    .map(|n| n.index)
-                    .unwrap_or(0);
+            let offset = if let Some((parent_node, _)) = parent {
                 let parent_mm = yup_to_zup_mm(world_translations[parent_node]);
                 let child_mm = yup_to_zup_mm(world_translations[node_idx]);
                 [
@@ -849,7 +798,7 @@ impl Skeleton {
 
             bones.push(BoneDef {
                 name: joint_name.clone(),
-                parent: parent_bone_idx.map(BoneId),
+                parent: parent.map(|(_, bone_idx)| BoneId(bone_idx)),
                 offset,
                 length: bone_length.max(1.0),
                 radius,
@@ -859,8 +808,6 @@ impl Skeleton {
                 pose_damping,
                 use_direct_offset: true,
             });
-
-            node_idx_to_bone_idx.insert(node_idx, bone_idx);
         }
 
         tracing::info!("glTF Skeleton (skin order): {} bones", bones.len());
@@ -1016,6 +963,38 @@ fn gltf_joint_to_vrm_name(joint_name: &str) -> String {
     }.to_string()
 }
 
+/// スキンのジョイント名を glTF ノードの index に直す（見つからなければジョイントの並び順で代用）
+fn resolve_joint_nodes(nodes: &[GltfNodeInfo], skin_joint_names: &[String]) -> Vec<usize> {
+    let name_to_node: HashMap<&str, usize> = nodes.iter()
+        .map(|n| (n.name.as_str(), n.index))
+        .collect();
+    skin_joint_names.iter().enumerate()
+        .map(|(skin_idx, name)| name_to_node.get(name.as_str()).copied().unwrap_or(skin_idx))
+        .collect()
+}
+
+/// ノード index → ボーン index（ジョイントの並び順）
+///
+/// 親が後ろに並ぶこともあるので、親子を調べる前に全ジョイント分を作っておく。
+fn bone_index_by_node(joint_nodes: &[usize]) -> HashMap<usize, usize> {
+    joint_nodes.iter().enumerate().map(|(bone_idx, &node_idx)| (node_idx, bone_idx)).collect()
+}
+
+/// glTFノードの親をたどり、最初に当たったスキンジョイントの (ノード index, ボーン index) を返す
+fn find_skin_parent(
+    node_idx: usize,
+    nodes: &[GltfNodeInfo],
+    node_idx_to_bone_idx: &HashMap<usize, usize>,
+) -> Option<(usize, usize)> {
+    let mut current = node_idx;
+    loop {
+        current = nodes.get(current)?.parent?;
+        if let Some(&bone_idx) = node_idx_to_bone_idx.get(&current) {
+            return Some((current, bone_idx));
+        }
+    }
+}
+
 /// glTFノード階層をたどってVRMボーンの親を見つける
 fn find_vrm_parent(
     node_idx: usize,
@@ -1094,8 +1073,8 @@ pub enum BoneBodyType {
 
 /// VRMスケルトンのボーンをKinematic/Dynamic/Fixedに分類
 pub fn classify_body_types(skeleton: &Skeleton) -> Vec<BoneBodyType> {
-    skeleton.bones.iter().enumerate().map(|(i, bone)| {
-        if i == 0 || bone.parent.is_none() {
+    skeleton.bones.iter().map(|bone| {
+        if bone.parent.is_none() {
             BoneBodyType::Fixed
         } else if is_kinematic_bone(&bone.name) {
             BoneBodyType::Kinematic
@@ -1360,5 +1339,93 @@ mod tests {
             assert!(!bone.length.is_nan(), "NaN in length for {}", bone.name);
             assert!(!bone.mass.is_nan(), "NaN in mass for {}", bone.name);
         }
+    }
+
+    #[test]
+    fn test_parse_vrm0_skips_only_invalid_bone() {
+        let json = serde_json::json!({
+            "VRM": { "humanoid": { "humanBones": [
+                { "bone": "hips", "node": 1 },
+                { "bone": "jaw", "node": -1 },
+                { "node": 3 },
+                { "bone": "head", "node": 4 }
+            ] } }
+        });
+        let bones = parse_vrm0(&json).expect("有効なボーンは残る").human_bones;
+        let names: Vec<_> = bones.iter().map(|b| b.bone.as_str()).collect();
+        assert_eq!(names, ["hips", "head"]);
+    }
+
+    /// 前後左右にも動くノード階層（直立だけだと位置ずれが見えない）
+    fn bent_nodes() -> Vec<GltfNodeInfo> {
+        let mut nodes = sample_nodes();
+        nodes[2].translation = [0.0, 0.1, -0.02];
+        nodes[3].translation = [0.01, 0.15, 0.03];
+        nodes[4].translation = [0.0, 0.3, 0.04];
+        nodes[6].translation = [0.02, -0.4, -0.03];
+        nodes
+    }
+
+    /// 各ボーンの開始位置が glTF ノードのワールド位置と一致すること
+    fn assert_matches_nodes(skeleton: &Skeleton, nodes: &[GltfNodeInfo], node_of: impl Fn(&str) -> usize) {
+        let world = compute_node_world_translations(nodes);
+        for (bone, (start, _)) in skeleton.bones.iter().zip(skeleton.compute_world_positions()) {
+            let expected = yup_to_zup_mm(world[node_of(&bone.name)]);
+            for axis in 0..3 {
+                assert!((start[axis] - expected[axis]).abs() < 0.01,
+                    "{}: {:?} != {:?}", bone.name, start, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_vrm_skeleton_positions_match_nodes() {
+        let humanoid = sample_humanoid();
+        let nodes = bent_nodes();
+        let node_of = |name: &str| humanoid.human_bones[name].node;
+        assert_matches_nodes(&Skeleton::from_vrm(&humanoid, &nodes), &nodes, node_of);
+
+        let joints: Vec<String> = nodes[1..].iter().map(|n| n.name.clone()).collect();
+        assert_matches_nodes(&Skeleton::from_vrm_skin_order(&humanoid, &nodes, &joints), &nodes, node_of);
+    }
+
+    #[test]
+    fn test_skin_order_child_before_parent() {
+        let humanoid = sample_humanoid();
+        let nodes = bent_nodes();
+        let joints: Vec<String> = nodes[1..].iter().rev().map(|n| n.name.clone()).collect();
+
+        let vrm = Skeleton::from_vrm_skin_order(&humanoid, &nodes, &joints);
+        let gltf = Skeleton::from_gltf_skin_joints(&nodes, &joints);
+        for skeleton in [&vrm, &gltf] {
+            // 並びは joints のまま、ルートは Hips だけ
+            let roots: Vec<_> = skeleton.bones.iter().enumerate()
+                .filter(|(_, b)| b.parent.is_none()).map(|(i, _)| i).collect();
+            assert_eq!(roots, [joints.len() - 1]);
+            let fixed = classify_body_types(skeleton).iter()
+                .filter(|t| **t == BoneBodyType::Fixed).count();
+            assert_eq!(fixed, 1);
+        }
+        assert_matches_nodes(&vrm, &nodes, |name| humanoid.human_bones[name].node);
+        assert_matches_nodes(&gltf, &nodes, |name| nodes.iter().position(|n| n.name == name).unwrap());
+    }
+
+    #[test]
+    fn test_root_scale_does_not_move_root() {
+        let mut nodes = sample_nodes();
+        nodes[0].translation = [0.0, 1.0, 0.0];
+        nodes[0].scale = [0.01; 3];
+        nodes[1].translation = [0.0, 10.0, 0.0];
+        let world = compute_node_world_translations(&nodes);
+        assert!((world[0][1] - 1.0).abs() < 1e-6);
+        assert!((world[1][1] - 1.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_mixamorig_prefix_classified_like_plain_name() {
+        for name in ["LeftArm", "RightForeArm", "LeftUpLeg", "RightLeg", "Hips", "LeftHand", "RightHandIndex1"] {
+            assert_eq!(is_kinematic_bone(&format!("mixamorig:{name}")), is_kinematic_bone(name), "{name}");
+        }
+        assert!(!is_kinematic_bone("mixamorig:LeftArm"));
     }
 }

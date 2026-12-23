@@ -5,7 +5,7 @@
 //!
 //! レンダラ非依存：morph weight をどう適用するかは consumer 側の責務。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// VRM 1.0 標準 preset 名（VRM 0.x は内部で 1.0 名に正規化）。
 ///
@@ -235,17 +235,21 @@ pub fn parse_vrm0_blend_shapes(extensions: &serde_json::Value) -> Option<Express
     let groups = master.get("blendShapeGroups")?.as_array()?;
     let mut out = Expressions::default();
 
+    let explicit_preset = |group: &serde_json::Value| {
+        ExpressionPreset::from_any(group.get("presetName")?.as_str()?)
+    };
+    let explicit: HashSet<ExpressionPreset> = groups.iter().filter_map(explicit_preset).collect();
+
     for group in groups {
         let name = group.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let preset_name = group
-            .get("presetName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
         // presetName が "unknown"（presetを設定し忘れた配布VRMが多い: 例 Hayase Yuuka は
         // Joy/Angry/Sorrow/Fun/Blink を名前だけで定義）なら、グループ名で解決を試みる。
         // from_any は "joy"/"sorrow"/"fun"/"blink" 等の名称揺れも吸収するので名前一致で拾える。
-        let preset = ExpressionPreset::from_any(preset_name)
-            .or_else(|| ExpressionPreset::from_any(name));
+        // presetName で定義済みの preset は上書きしない（名前だけの方は custom に残す）。
+        let preset = explicit_preset(group).or_else(|| {
+            ExpressionPreset::from_any(name)
+                .filter(|p| !explicit.contains(p) && !out.presets.contains_key(p))
+        });
 
         let binds = group
             .get("binds")
@@ -301,26 +305,86 @@ pub fn parse_vrm0_blend_shapes(extensions: &serde_json::Value) -> Option<Express
     Some(out)
 }
 
-/// 表情 weight 群を [0,1] にクランプし、`is_binary` の表情は 0.5 で 0/1 にスナップ。
+/// システムが自動で動かす（procedural な）表情の種類。他の表情の override で抑制される。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProceduralKind {
+    Blink,
+    LookAt,
+    Mouth,
+}
+
+impl ProceduralKind {
+    fn of(preset: ExpressionPreset) -> Option<Self> {
+        use ExpressionPreset::*;
+        match preset {
+            Blink | BlinkLeft | BlinkRight => Some(Self::Blink),
+            LookUp | LookDown | LookLeft | LookRight => Some(Self::LookAt),
+            Aa | Ih | Ou | Ee | Oh => Some(Self::Mouth),
+            Happy | Angry | Sad | Relaxed | Surprised | Neutral => None,
+        }
+    }
+
+    /// `expr` がこの種類に対して持つ override 設定
+    fn override_mode(self, expr: &Expression) -> OverrideMode {
+        match self {
+            Self::Blink => expr.override_blink,
+            Self::LookAt => expr.override_look_at,
+            Self::Mouth => expr.override_mouth,
+        }
+    }
+}
+
+/// `isBinary` の表情を 1 とみなす境目（これより大きい時だけ 1）
+const BINARY_THRESHOLD: f32 = 0.5;
+
+/// 表情 weight 群を VRM 1.0 の規則で最終値にする。
 ///
-/// `out` には Expression 1 つあたりに対する最終 weight（clamp 済み）が入る。
+/// 1. [0,1] にクランプし、`is_binary` は 0.5 より大きければ 1、それ以外は 0 にスナップ
+/// 2. まばたき・視線・口は、同時に効いている別種の表情の override（block / blend）で抑制
+///
+/// `out` には Expression 1 つあたりに対する最終 weight が入る。
 /// MorphTarget への落とし込みは consumer の責務。
 pub fn resolve_weights(
     expressions: &Expressions,
     requested: &HashMap<ExpressionPreset, f32>,
 ) -> HashMap<ExpressionPreset, f32> {
-    let mut out = HashMap::new();
-    for (preset, &w) in requested {
-        let Some(expr) = expressions.get_preset(*preset) else { continue };
-        let w = w.clamp(0.0, 1.0);
-        let final_w = if expr.is_binary {
-            if w >= 0.5 { 1.0 } else { 0.0 }
-        } else {
-            w
-        };
-        out.insert(*preset, final_w);
-    }
-    out
+    let active: Vec<(ExpressionPreset, &Expression, f32)> = requested
+        .iter()
+        .filter_map(|(&preset, &w)| {
+            let expr = expressions.get_preset(preset)?;
+            let w = w.clamp(0.0, 1.0);
+            let w = match expr.is_binary {
+                true if w > BINARY_THRESHOLD => 1.0,
+                true => 0.0,
+                false => w,
+            };
+            Some((preset, expr, w))
+        })
+        .collect();
+
+    // 同じ種類どうしの override は無効（仕様）
+    let suppression = |kind: ProceduralKind| -> f32 {
+        active
+            .iter()
+            .filter(|(preset, _, w)| *w > 0.0 && ProceduralKind::of(*preset) != Some(kind))
+            .map(|(_, expr, w)| match kind.override_mode(expr) {
+                OverrideMode::None => 0.0,
+                OverrideMode::Block => 1.0,
+                OverrideMode::Blend => *w,
+            })
+            .sum::<f32>()
+            .min(1.0)
+    };
+
+    active
+        .iter()
+        .map(|&(preset, expr, w)| {
+            let suppressed = ProceduralKind::of(preset).map_or(0.0, suppression);
+            // binary は中間値を取れないので、少しでも抑制されたら 0（仕様）
+            let factor = if expr.is_binary && suppressed > 0.0 { 0.0 } else { 1.0 - suppressed };
+            (preset, w * factor)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -423,5 +487,92 @@ mod tests {
         req.insert(ExpressionPreset::Blink, 0.3);
         let out = resolve_weights(&exprs, &req);
         assert_eq!(out[&ExpressionPreset::Blink], 0.0);
+    }
+
+    fn vrm0(groups: serde_json::Value) -> Expressions {
+        parse_vrm0_blend_shapes(&json!({
+            "VRM": { "blendShapeMaster": { "blendShapeGroups": groups } }
+        }))
+        .expect("vrm0 parsed")
+    }
+
+    #[test]
+    fn vrm0_group_name_resolves_unset_preset() {
+        let exprs = vrm0(json!([
+            {"name": "Joy", "presetName": "unknown", "binds": [{"mesh": 0, "index": 3, "weight": 100}]}
+        ]));
+        assert_eq!(exprs.presets[&ExpressionPreset::Happy].morph_target_binds[0].index, 3);
+    }
+
+    #[test]
+    fn vrm0_explicit_preset_beats_group_name() {
+        let explicit = json!({"name": "まばたき", "presetName": "blink", "binds": [{"mesh": 0, "index": 7, "weight": 100}]});
+        let by_name = json!({"name": "Blink", "presetName": "unknown", "binds": [{"mesh": 0, "index": 1, "weight": 100}]});
+        // 並び順によらず、正規の preset が残り、名前だけの方は custom に残る
+        for groups in [json!([explicit, by_name]), json!([by_name, explicit])] {
+            let exprs = vrm0(groups);
+            assert_eq!(exprs.presets[&ExpressionPreset::Blink].morph_target_binds[0].index, 7);
+            assert_eq!(exprs.get_custom("Blink").expect("custom に残る").morph_target_binds[0].index, 1);
+        }
+    }
+
+    /// `(preset, isBinary, overrideBlink)` から表情セットを作る
+    fn with_override_blink(defs: &[(ExpressionPreset, bool, OverrideMode)]) -> Expressions {
+        let mut out = Expressions::default();
+        for &(preset, is_binary, override_blink) in defs {
+            out.presets.insert(
+                preset,
+                Expression {
+                    kind: ExpressionKind::Preset(preset),
+                    morph_target_binds: vec![],
+                    is_binary,
+                    override_blink,
+                    override_look_at: OverrideMode::None,
+                    override_mouth: OverrideMode::None,
+                },
+            );
+        }
+        out
+    }
+
+    fn blink_weight(exprs: &Expressions, req: &[(ExpressionPreset, f32)]) -> f32 {
+        resolve_weights(exprs, &req.iter().copied().collect())[&ExpressionPreset::Blink]
+    }
+
+    #[test]
+    fn override_block_and_blend_suppress_blink() {
+        use ExpressionPreset::{Angry, Blink, Happy};
+        let block = with_override_blink(&[(Happy, false, OverrideMode::Block), (Blink, false, OverrideMode::None)]);
+        assert_eq!(blink_weight(&block, &[(Happy, 0.1), (Blink, 1.0)]), 0.0);
+        assert_eq!(blink_weight(&block, &[(Happy, 0.0), (Blink, 1.0)]), 1.0);
+
+        let blend = with_override_blink(&[
+            (Happy, false, OverrideMode::Blend),
+            (Angry, false, OverrideMode::Blend),
+            (Blink, false, OverrideMode::None),
+        ]);
+        assert!((blink_weight(&blend, &[(Happy, 0.25), (Blink, 0.8)]) - 0.6).abs() < 1e-6);
+        // 複数の表情の抑制は足し合わせ、1 で飽和する
+        assert!((blink_weight(&blend, &[(Happy, 0.25), (Angry, 0.25), (Blink, 1.0)]) - 0.5).abs() < 1e-6);
+        assert_eq!(blink_weight(&blend, &[(Happy, 0.7), (Angry, 0.7), (Blink, 1.0)]), 0.0);
+    }
+
+    #[test]
+    fn override_follows_binary_output() {
+        use ExpressionPreset::{Blink, Happy};
+        // 抑制する側が binary: 出力が 0 の間は抑制しない
+        let src = with_override_blink(&[(Happy, true, OverrideMode::Block), (Blink, false, OverrideMode::None)]);
+        assert_eq!(blink_weight(&src, &[(Happy, 0.5), (Blink, 0.8)]), 0.8);
+        assert_eq!(blink_weight(&src, &[(Happy, 0.6), (Blink, 0.8)]), 0.0);
+        // 抑制される側が binary: 少しでも抑制されたら 0
+        let dst = with_override_blink(&[(Happy, false, OverrideMode::Blend), (Blink, true, OverrideMode::None)]);
+        assert_eq!(blink_weight(&dst, &[(Happy, 0.1), (Blink, 1.0)]), 0.0);
+    }
+
+    #[test]
+    fn override_of_same_kind_is_ignored() {
+        use ExpressionPreset::{Blink, BlinkLeft};
+        let exprs = with_override_blink(&[(BlinkLeft, false, OverrideMode::Block), (Blink, false, OverrideMode::None)]);
+        assert_eq!(blink_weight(&exprs, &[(BlinkLeft, 1.0), (Blink, 1.0)]), 1.0);
     }
 }

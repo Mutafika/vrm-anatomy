@@ -2,6 +2,8 @@
 //!
 //! glTFスキンデータからメッシュを骨格アニメーションで変形する。
 
+use crate::hierarchy::parents_first;
+
 /// スキン付き頂点
 #[derive(Clone, Debug)]
 pub struct SkinVertex {
@@ -129,7 +131,7 @@ pub fn compute_joint_matrices(
     let count = node_translations.len();
     let mut world_matrices = vec![mat4_identity(); count];
 
-    for i in 0..count {
+    for i in parents_first(&parents[..count]) {
         // ローカル変換: T * R_bind * R_anim
         let t = translation_mat4(node_translations[i]);
         let r_bind = quat_to_mat4(node_rotations[i]);
@@ -247,5 +249,20 @@ mod tests {
         m[0][3] = 10.0; // translate x by 10
         let result = cpu_skin_lbs(&mesh, &vec![m]);
         assert!((result[0].position[0] - 10.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_joint_matrices_child_before_parent() {
+        // glTF は joints の並びで親が先に来ることを保証しない
+        let identity_quat = [0.0, 0.0, 0.0, 1.0];
+        let matrices = compute_joint_matrices(
+            &[],
+            &[[1.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+            &[identity_quat; 2],
+            &[Some(1), None],
+            &[],
+        );
+        assert!((matrices[0][0][3] - 6.0).abs() < 1e-6);
+        assert!((matrices[1][0][3] - 5.0).abs() < 1e-6);
     }
 }

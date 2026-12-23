@@ -4,8 +4,10 @@
 //! 数学ライブラリ非依存（[f32; 3]/[f32; 4]ベース）。
 
 pub mod animation;
+mod bone_alias;
 pub mod expression;
 pub mod gltf_types;
+mod hierarchy;
 pub mod skeleton;
 pub mod skinning;
 pub mod vrm;
